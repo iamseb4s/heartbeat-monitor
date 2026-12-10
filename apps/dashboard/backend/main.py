@@ -10,6 +10,7 @@ from sqlalchemy import text
 from typing import List, Optional, Dict
 import pandas as pd
 import datetime
+import json
 import os
 import time
 import pytz
@@ -99,6 +100,222 @@ _STATS_TTL = {
 }
 _stats_cache: Dict[str, tuple] = {}
 _light_cache: Dict[str, tuple] = {}
+
+# Ranges served from pre-aggregated daily rollups (one point per day).
+ROLLUP_RANGES = {"7d", "30d"}
+
+_stats_cache: Dict[str, tuple] = {}
+_light_cache: Dict[str, tuple] = {}
+
+
+async def fetch_rollup_history(db: AsyncSession, range_str: str):
+    """History + stats for 30d from daily rollups + today's raw partial.
+
+    Same (history_data, stats) shape as fetch_analytics_optimized, but reads
+    ~30 rollup rows instead of scanning millions of raw rows.
+    """
+    lima_tz = pytz.timezone("America/Lima")
+    now = datetime.datetime.now(lima_tz)
+    today_str = now.strftime("%Y-%m-%d")
+    rollup_days = 30 if range_str == "30d" else 7
+    start_date = (now - datetime.timedelta(days=rollup_days)).strftime("%Y-%m-%d")
+
+    # 1. Closed days from rollups (fast: ~30 rows)
+    res_g = await db.execute(
+        text("SELECT * FROM daily_global_rollups WHERE date_lima >= :start AND date_lima < :today ORDER BY date_lima"),
+        {"start": start_date, "today": today_str},
+    )
+    g_rows = res_g.fetchall()
+    res_s = await db.execute(
+        text("SELECT * FROM daily_service_rollups WHERE date_lima >= :start AND date_lima < :today ORDER BY date_lima"),
+        {"start": start_date, "today": today_str},
+    )
+    s_rows = res_s.fetchall()
+
+    # 2. Today's partial from raw (small: at most one day of rows)
+    res_t = await db.execute(
+        text("""SELECT avg(cpu_percent) as cpu, avg(ram_percent) as ram, avg(disk_percent) as disk,
+                       avg(cycle_duration_ms) as cycle, avg(ping_ms) as ping,
+                       max(cpu_percent) as cpu_max, min(cpu_percent) as cpu_min,
+                       max(ping_ms) as ping_max, min(ping_ms) as ping_min,
+                       max(cycle_duration_ms) as cyc_max, min(cycle_duration_ms) as cyc_min,
+                       count(*) as n,
+                       sum(case when internet_status = 1 then 1 else 0 end) as net_ok,
+                       sum(case when internet_status = 0 then 1 else 0 end) as net_fail,
+                       avg(case when worker_status = 200 then 1 else 0 end) as worker_up
+                FROM monitoring_cycles WHERE substr(timestamp_lima, 1, 10) = :today"""),
+        {"today": today_str},
+    )
+    today = res_t.one()
+    res_ts = await db.execute(
+        text("""SELECT s.service_name, s.status, count(*) as cnt, avg(s.latency_ms) as lat,
+                       max(s.latency_ms) as mx, min(s.latency_ms) as mn
+                FROM service_checks s JOIN monitoring_cycles m ON s.cycle_id = m.id
+                WHERE substr(m.timestamp_lima, 1, 10) = :today GROUP BY s.service_name, s.status"""),
+        {"today": today_str},
+    )
+    today_svc = res_ts.fetchall()
+
+    # 3. Build daily-point history (closed days + today)
+    times, sys_cpu, sys_ram, sys_disk, cycle_dur, pings = [], [], [], [], [], []
+    day_avgs = []
+    for r in g_rows:
+        times.append(r.date_lima)
+        sys_cpu.append(round(r.cpu_avg, 2) if r.cpu_avg is not None else None)
+        sys_ram.append(round(r.ram_avg, 2) if r.ram_avg is not None else None)
+        sys_disk.append(round(r.disk_avg, 2) if r.disk_avg is not None else None)
+        cycle_dur.append(int(r.cycle_avg) if r.cycle_avg is not None else None)
+        pings.append(int(r.ping_avg) if r.ping_avg is not None else None)
+        day_avgs.append(r)
+    if (today.n or 0) > 0:
+        times.append(today_str + " (today)")
+        sys_cpu.append(round(today.cpu, 2) if today.cpu is not None else None)
+        sys_ram.append(round(today.ram, 2) if today.ram is not None else None)
+        sys_disk.append(round(today.disk, 2) if today.disk is not None else None)
+        cycle_dur.append(int(today.cycle) if today.cycle is not None else None)
+        pings.append(int(today.ping) if today.ping is not None else None)
+    history_data = {
+        "times": times,
+        "system": {"cpu": sys_cpu, "ram": sys_ram, "disk": sys_disk},
+        "cycle_duration": cycle_dur,
+        "ping": pings,
+        "services": {},
+    }
+
+    svc_day = {}
+    for r in s_rows:
+        svc_day.setdefault(r.service_name, {})[r.date_lima] = r.lat_avg
+    today_lat = {}
+    for r in today_svc:
+        today_lat.setdefault(r.service_name, []).append(r)
+    all_services = set(svc_day) | set(today_lat)
+    for s_name in all_services:
+        series = []
+        for r in g_rows:
+            v = svc_day.get(s_name, {}).get(r.date_lima)
+            series.append(round(v, 2) if v is not None else None)
+        if (today.n or 0) > 0:
+            rows = today_lat.get(s_name, [])
+            tot = sum(x.cnt for x in rows)
+            w = sum((x.lat or 0) * x.cnt for x in rows)
+            series.append(round(w / tot, 2) if tot else None)
+        history_data["services"][s_name] = series
+
+    # 4. Combine stats (exact: weighted avgs, global min/max, summed counts)
+    tot_cycles = sum(r.cycles for r in g_rows) + (today.n or 0)
+    def wavg(rows, field):
+        tot = sum(r.cycles for r in rows)
+        if not tot:
+            return None
+        return sum((getattr(r, field) or 0) * r.cycles for r in rows) / tot
+
+    c_max = max([r.cpu_max for r in g_rows if r.cpu_max is not None] + ([today.cpu_max] if today and today.cpu_max is not None else []), default=0)
+    c_min = min([r.cpu_min for r in g_rows if r.cpu_min is not None] + ([today.cpu_min] if today and today.cpu_min is not None else []), default=0)
+    p_max = max([r.ping_max for r in g_rows if r.ping_max is not None] + ([today.ping_max] if today and today.ping_max is not None else []), default=0)
+    p_min = min([r.ping_min for r in g_rows if r.ping_min is not None] + ([today.ping_min] if today and today.ping_min is not None else []), default=0)
+    cy_max = max([r.cycle_max for r in g_rows if r.cycle_max is not None] + ([today.cyc_max] if today and today.cyc_max is not None else []), default=0)
+    cy_min = min([r.cycle_min for r in g_rows if r.cycle_min is not None] + ([today.cyc_min] if today and today.cyc_min is not None else []), default=0)
+
+    cpu_avg = wavg(g_rows, "cpu_avg")
+    if today.n and today.cpu is not None and tot_cycles:
+        prev = (cpu_avg or 0) * (tot_cycles - today.n)
+        cpu_avg = (prev + today.cpu * today.n) / tot_cycles
+
+    net_ok = sum(r.net_ok or 0 for r in g_rows) + (today.net_ok or 0)
+    net_fail = sum(r.net_fail or 0 for r in g_rows) + (today.net_fail or 0)
+    net_uptime = round(net_ok / (net_ok + net_fail) * 100, 2) if (net_ok + net_fail) else 0
+
+    worker_dist = {}
+    for r in g_rows:
+        try:
+            d = json.loads(r.worker_dist_json or "{}") if isinstance(r.worker_dist_json, str) else {}
+        except (ValueError, TypeError):
+            d = {}
+        for k, v in d.items():
+            worker_dist[k] = worker_dist.get(k, 0) + v
+    w_tot = sum(worker_dist.values())
+    w_ok = worker_dist.get("200", 0)
+    # include today's worker rows via worker_up ratio approximation using cycle counts
+    if today.n:
+        t_ok = round((today.worker_up or 0) * today.n)
+        worker_dist["200"] = w_ok + t_ok
+        w_tot += today.n
+        w_ok = worker_dist["200"]
+    worker_uptime = round(w_ok / w_tot * 100, 2) if w_tot else 0
+    worker_dist_list = [{"value": v, "name": k} for k, v in sorted(worker_dist.items(), key=lambda x: -x[1])]
+
+    svc_stats_dict = {}
+    all_svc = set(r.service_name for r in s_rows) | set(r.service_name for r in today_svc)
+    for s_name in all_svc:
+        dist = {}
+        lat_tot, lat_w = 0, 0.0
+        lat_mx, lat_mn = None, None
+        for r in s_rows:
+            if r.service_name != s_name:
+                continue
+            for st in ("healthy", "down", "error", "timeout", "unknown"):
+                v = getattr(r, st, 0) or 0
+                if v:
+                    dist[st] = dist.get(st, 0) + v
+            if (r.lat_count or 0) and r.lat_avg is not None:
+                lat_tot += r.lat_count
+                lat_w += r.lat_avg * r.lat_count
+            if r.lat_max is not None:
+                lat_mx = r.lat_max if lat_mx is None else max(lat_mx, r.lat_max)
+            if r.lat_min is not None:
+                lat_mn = r.lat_min if lat_mn is None else min(lat_mn, r.lat_min)
+        for r in today_svc:
+            if r.service_name != s_name:
+                continue
+            dist[r.status] = dist.get(r.status, 0) + r.cnt
+            if r.lat is not None:
+                lat_tot += r.cnt
+                lat_w += r.lat * r.cnt
+            if r.mx is not None:
+                lat_mx = r.mx if lat_mx is None else max(lat_mx, r.mx)
+            if r.mn is not None:
+                lat_mn = r.mn if lat_mn is None else min(lat_mn, r.mn)
+        total = sum(dist.values())
+        healthy = dist.get("healthy", 0)
+        s_avg = round(lat_w / lat_tot, 2) if lat_tot else 0
+        s_mx = int(lat_mx) if lat_mx is not None else 0
+        s_mn = int(lat_mn) if lat_mn is not None else 0
+        svc_stats_dict[s_name] = {
+            "uptime": round(healthy / total * 100, 2) if total else 0,
+            "success": healthy,
+            "failure": total - healthy,
+            "distribution": dist,
+            "max": s_mx,
+            "avg": s_avg,
+            "min": s_mn,
+            "jitter": s_mx - s_mn,
+        }
+
+    stats_summary = {
+        "network_uptime": net_uptime,
+        "network_counts": {"success": net_ok, "failure": net_fail},
+        "worker_uptime": worker_uptime,
+        "worker_dist": worker_dist_list,
+        "services": svc_stats_dict,
+        "cycle_stats": {"max": int(cy_max), "avg": 0, "min": int(cy_min), "jitter": int(cy_max) - int(cy_min)},
+        "ping_stats": {"max": int(p_max), "avg": 0, "min": int(p_min), "jitter": int(p_max) - int(p_min)},
+    }
+    void_cycle_avg = wavg(g_rows, "cycle_avg")
+    void_ping_avg = wavg(g_rows, "ping_avg")
+    tot_closed = sum(r.cycles for r in g_rows)
+    if today.n:
+        if today.cycle is not None:
+            prev = (void_cycle_avg or 0) * tot_closed
+            void_cycle_avg = (prev + today.cycle * today.n) / (tot_closed + today.n)
+        if today.ping is not None:
+            prev = (void_ping_avg or 0) * tot_closed
+            void_ping_avg = (prev + today.ping * today.n) / (tot_closed + today.n)
+    if void_cycle_avg is not None:
+        stats_summary["cycle_stats"]["avg"] = int(void_cycle_avg)
+    if void_ping_avg is not None:
+        stats_summary["ping_stats"]["avg"] = int(void_ping_avg)
+
+    return history_data, stats_summary
 
 
 def _range_bounds(range_str: str):
@@ -522,8 +739,13 @@ async def get_live_metrics(range: str = "1h", mode: str = "full", db: AsyncSessi
     if not cycle:
         raise HTTPException(status_code=404, detail="No metrics found in database")
 
-    # Fetch historical data (split lanes: light = fresh curves + cached stats)
-    if mode == "light":
+    # Fetch historical data.
+    # 30d reads pre-aggregated daily rollups (ms). Other ranges use the
+    # raw path with lanes: light = fresh curves + cached stats, full = all fresh.
+    if range in ROLLUP_RANGES:
+        history_data, stats = await fetch_rollup_history(db, range)
+        _stats_cache[range] = (time.monotonic(), stats)
+    elif mode == "light":
         history_data = await fetch_light_curves(db, range)
         cached = _stats_cache.get(range)
         ttl = _STATS_TTL.get(range, 60)
