@@ -108,3 +108,34 @@ def test_purge_keeps_retention_window(tmp_path, monkeypatch):
     remaining = con.execute("SELECT DISTINCT substr(timestamp_lima,1,10) FROM monitoring_cycles").fetchall()
     con.close()
     assert [r[0] for r in remaining] == ["2026-06-01"]
+
+
+def test_daily_maintenance_rolls_up_and_purges(tmp_path, monkeypatch):
+    """Backend daily job: rolls up closed days and purges raw beyond retention."""
+    import main as agent_main
+
+    db_file = tmp_path / "roll4.db"
+    monkeypatch.setattr(database, "DB_FILE", db_file)
+    database.initialize_database()
+    _seed_day(db_file, "2026-01-01", n_cycles=4)   # old: rolled up + purged
+    _seed_day(db_file, "2026-06-05", n_cycles=4)   # recent: rolled up, kept raw
+
+    _freeze_today(monkeypatch, 2026, 6, 6)
+    monkeypatch.setattr(agent_main, "RAW_RETENTION_DAYS", 30)
+    monkeypatch.setattr(agent_main, "_last_rollup_run", None)
+
+    agent_main._daily_maintenance()
+
+    con = sqlite3.connect(str(db_file))
+    rolled = [r[0] for r in con.execute("SELECT date_lima FROM daily_global_rollups ORDER BY 1").fetchall()]
+    raw = [r[0] for r in con.execute("SELECT DISTINCT substr(timestamp_lima,1,10) FROM monitoring_cycles ORDER BY 1").fetchall()]
+    con.close()
+
+    assert rolled == ["2026-01-01", "2026-06-05"]
+    assert raw == ["2026-06-05"]
+
+    # Same-day second call is a no-op
+    agent_main._daily_maintenance()
+    con = sqlite3.connect(str(db_file))
+    assert con.execute("SELECT COUNT(*) FROM daily_global_rollups").fetchone()[0] == 2
+    con.close()

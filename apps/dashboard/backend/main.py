@@ -85,27 +85,8 @@ def smart_round(val: float) -> float:
     val = round(val, 2)
     return int(val) if val.is_integer() else val
 
-# --- Heavy-stats cache (slow lane) ---
-# Curves stay on the 10s fast lane; min/max/avg/jitter/distributions are
-# expensive full-range scans, so they are cached per range with TTL.
-_STATS_TTL = {
-    "live": 15,
-    "1h": 15,
-    "3h": 60,
-    "6h": 60,
-    "12h": 60,
-    "24h": 120,
-    "7d": 120,
-    "30d": 300,
-}
-_stats_cache: Dict[str, tuple] = {}
-_light_cache: Dict[str, tuple] = {}
-
 # Ranges served from pre-aggregated daily rollups (one point per day).
 ROLLUP_RANGES = {"7d", "30d"}
-
-_stats_cache: Dict[str, tuple] = {}
-_light_cache: Dict[str, tuple] = {}
 
 
 async def fetch_rollup_history(db: AsyncSession, range_str: str):
@@ -342,99 +323,6 @@ def _range_bounds(range_str: str):
     start_time_iso = datetime.datetime.fromtimestamp(start_ts, tz=lima_tz).isoformat()
     return lima_tz, now, now_ts, start_ts, interval, start_time_iso
 
-
-async def fetch_light_curves(db: AsyncSession, range_str: str):
-    """Fast lane: only the grouped buckets for charts (no heavy stats)."""
-    lima_tz, now, now_ts, start_ts, interval, start_time_iso = _range_bounds(range_str)
-
-    query_global = text(f"""
-        SELECT
-            (strftime('%s', timestamp_lima) / {interval}) * {interval} as bucket_ts,
-            avg(cpu_percent) as cpu,
-            avg(ram_percent) as ram,
-            avg(disk_percent) as disk,
-            avg(cycle_duration_ms) as cycle,
-            avg(ping_ms) as ping,
-            max(timestamp_lima) as last_ts_in_bucket
-        FROM monitoring_cycles
-        WHERE timestamp_lima >= :start
-        GROUP BY bucket_ts
-        ORDER BY bucket_ts ASC
-    """)
-    result_global = await db.execute(query_global, {"start": start_time_iso})
-    rows_global = result_global.fetchall()
-    data_map = {r.bucket_ts: r for r in rows_global}
-
-    times = []
-    sys_cpu, sys_ram, sys_disk = [], [], []
-    cycle_dur, pings = [], []
-    current_ts = start_ts
-    while current_ts <= now_ts:
-        row = data_map.get(current_ts)
-        if row and row.last_ts_in_bucket:
-            time_label = smart_format_date(row.last_ts_in_bucket)
-        else:
-            dt = datetime.datetime.fromtimestamp(current_ts, tz=lima_tz)
-            now_local = datetime.datetime.now(lima_tz)
-            if dt.date() == now_local.date():
-                time_label = dt.strftime('%I:%M:%S %p')
-            else:
-                time_label = dt.strftime('%Y-%m-%d %I:%M:%S %p')
-        times.append(time_label)
-        if row:
-            sys_cpu.append(round(row.cpu, 2))
-            sys_ram.append(round(row.ram, 2))
-            sys_disk.append(round(row.disk, 2))
-            cycle_dur.append(int(row.cycle))
-            pings.append(int(row.ping) if row.ping is not None else None)
-        else:
-            sys_cpu.append(None)
-            sys_ram.append(None)
-            sys_disk.append(None)
-            cycle_dur.append(None)
-            pings.append(None)
-        current_ts += interval
-
-    history_data = {
-        "times": times,
-        "system": {"cpu": sys_cpu, "ram": sys_ram, "disk": sys_disk},
-        "cycle_duration": cycle_dur,
-        "ping": pings,
-        "services": {}
-    }
-
-    query_services = text(f"""
-        SELECT
-            service_name,
-            (strftime('%s', m.timestamp_lima) / {interval}) * {interval} as bucket_ts,
-            avg(latency_ms) as lat
-        FROM service_checks s
-        JOIN monitoring_cycles m ON s.cycle_id = m.id
-        WHERE m.timestamp_lima >= :start
-        GROUP BY service_name, bucket_ts
-        ORDER BY bucket_ts ASC
-    """)
-    result_svc = await db.execute(query_services, {"start": start_time_iso})
-    rows_svc = result_svc.fetchall()
-    svc_data_map = {}
-    service_names = set()
-    for r in rows_svc:
-        service_names.add(r.service_name)
-        if r.service_name not in svc_data_map:
-            svc_data_map[r.service_name] = {}
-        svc_data_map[r.service_name][r.bucket_ts] = int(r.lat) if r.lat is not None else None
-
-    svc_series_map = {}
-    for s_name in service_names:
-        s_data = []
-        current_ts = start_ts
-        while current_ts <= now_ts:
-            val = svc_data_map.get(s_name, {}).get(current_ts)
-            s_data.append(val if val is not None else None)
-            current_ts += interval
-        svc_series_map[s_name] = s_data
-    history_data["services"] = svc_series_map
-    return history_data
 
 
 async def fetch_analytics_optimized(db: AsyncSession, range_str: str):
@@ -720,11 +608,10 @@ async def fetch_analytics_optimized(db: AsyncSession, range_str: str):
     return history_data, stats_summary
 
 @app.get("/api/live", response_model=schemas.DashboardResponse)
-async def get_live_metrics(range: str = "1h", mode: str = "full", db: AsyncSession = Depends(get_db)):
+async def get_live_metrics(range: str = "1h", db: AsyncSession = Depends(get_db)):
     """
     Returns the most recent cycle data and historical analytics.
-    mode=full: curves + heavy stats recomputed (slow lane, refreshes cache).
-    mode=light: fresh curves + cached heavy stats (fast lane, 10s polling).
+    History: rollups for 7d/30d, raw scan otherwise (bounded by retention).
     """
     # Fetch the latest cycle with service checks
     stmt = (
@@ -740,23 +627,12 @@ async def get_live_metrics(range: str = "1h", mode: str = "full", db: AsyncSessi
         raise HTTPException(status_code=404, detail="No metrics found in database")
 
     # Fetch historical data.
-    # 30d reads pre-aggregated daily rollups (ms). Other ranges use the
-    # raw path with lanes: light = fresh curves + cached stats, full = all fresh.
+    # 7d/30d read pre-aggregated daily rollups (~30 rows, ms).
+    # Other ranges scan raw data (retention keeps this bounded to 30d).
     if range in ROLLUP_RANGES:
         history_data, stats = await fetch_rollup_history(db, range)
-        _stats_cache[range] = (time.monotonic(), stats)
-    elif mode == "light":
-        history_data = await fetch_light_curves(db, range)
-        cached = _stats_cache.get(range)
-        ttl = _STATS_TTL.get(range, 60)
-        if cached and (time.monotonic() - cached[0]) < ttl:
-            stats = cached[1]
-        else:
-            _, stats = await fetch_analytics_optimized(db, range)
-            _stats_cache[range] = (time.monotonic(), stats)
     else:
         history_data, stats = await fetch_analytics_optimized(db, range)
-        _stats_cache[range] = (time.monotonic(), stats)
     
     if not history_data:
         history_data = {"times": [], "system": {"cpu":[], "ram":[], "disk":[]}, "cycle_duration":[], "ping":[], "services":{}}

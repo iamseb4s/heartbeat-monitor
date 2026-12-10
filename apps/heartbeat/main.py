@@ -1,6 +1,7 @@
 import datetime
 import time
 import json
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # Module imports
@@ -8,6 +9,7 @@ import database
 import monitors
 import alerts
 import config
+import rollup
 
 # Initialize psutil for accurate first readings
 import psutil
@@ -15,6 +17,57 @@ psutil.cpu_percent(interval=None)
 
 # Global variables
 global_states = alerts.global_states
+
+# Retention: raw rows older than this many days are purged after rollups
+# exist. Rollup summaries are kept indefinitely for audit.
+RAW_RETENTION_DAYS = int(__import__('os').getenv('RAW_RETENTION_DAYS', 30))
+_last_rollup_run = None
+_maintenance_lock = threading.Lock()
+_maintenance_running = False
+
+
+def _daily_maintenance():
+    """Rolls up missing closed days and purges old raw data (once per day).
+
+    Runs in a daemon thread so the 10s monitoring loop never blocks; each
+    per-day purge commits independently and WAL lets writes interleave.
+    """
+    global _last_rollup_run
+    now = datetime.datetime.now(config.LIMA_TZ)
+    today = now.strftime('%Y-%m-%d')
+    if _last_rollup_run == today:
+        return
+    _last_rollup_run = today
+    try:
+        print("Daily maintenance: rolling up closed days...", flush=True)
+        pending = rollup.rollup_missing(str(database.DB_FILE))
+        print(f"Daily maintenance: {len(pending)} day(s) rolled up.", flush=True)
+        purged = rollup.purge_old_raw(str(database.DB_FILE), RAW_RETENTION_DAYS)
+        if purged:
+            print(f"Daily maintenance: purged raw data for {len(purged)} day(s).", flush=True)
+    except Exception as e:
+        print(f"Daily maintenance error: {e}", flush=True)
+
+
+def _start_daily_maintenance_thread():
+    """Schedules the daily job in the background (loop stays responsive)."""
+    global _maintenance_running
+    with _maintenance_lock:
+        if _maintenance_running:
+            return None
+        _maintenance_running = True
+    t = threading.Thread(target=_run_maintenance_safe, name="daily-maintenance", daemon=True)
+    t.start()
+    return t
+
+
+def _run_maintenance_safe():
+    global _maintenance_running
+    try:
+        _daily_maintenance()
+    finally:
+        with _maintenance_lock:
+            _maintenance_running = False
 
 def main(run_once=False):
     """Main monitoring loop with parallel data collection."""
@@ -31,6 +84,10 @@ def main(run_once=False):
     sorted_service_names = sorted(config.SERVICES_TO_CHECK.keys())
     print(f"Starting monitoring loop. Monitoring services: {sorted_service_names}")
     print(f"Config: Interval={config.LOOP_INTERVAL_SECONDS}s, Threshold={config.STATUS_CHANGE_THRESHOLD} cycles per state change.")
+    print(f"Config: Raw retention={RAW_RETENTION_DAYS}d (rollups kept forever).")
+
+    # Catch up rollups + purge on startup (background, never blocks the loop)
+    _start_daily_maintenance_thread()
     
     while True:
         try:
@@ -43,6 +100,9 @@ def main(run_once=False):
             now_lima = datetime.datetime.now(config.LIMA_TZ)
             timestamp_lima = now_lima.isoformat()
             timestamp_pretty = now_lima.strftime('%Y-%m-%d %H:%M:%S')
+
+            # --- Daily maintenance (background thread, once per date) ---
+            _start_daily_maintenance_thread()
 
             # --- Collect System-Level Metrics ---
             sys_metrics = monitors.get_system_metrics()
