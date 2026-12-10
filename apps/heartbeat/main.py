@@ -20,8 +20,8 @@ def main(run_once=False):
     """Main monitoring loop with parallel data collection."""
     database.initialize_database()
     
-    if not config.N8N_WEBHOOK_URL:
-        print("WARNING: N8N_WEBHOOK_URL is not set. Alerts will NOT be sent.")
+    if not config.TELEGRAM_BOT_TOKEN or not config.TELEGRAM_CHAT_ID:
+        print("WARNING: TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is not set. Alerts will NOT be sent.")
 
     if not config.SERVICES_TO_CHECK:
         print("CRITICAL: No services configured. Please set SERVICE_URL_* environment variables.")

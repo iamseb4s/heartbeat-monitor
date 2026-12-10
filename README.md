@@ -101,7 +101,7 @@ The agent operates in a main loop, executing every 10 seconds, coordinating coll
             v                                                       |
     [ 3. Process State (Debounce Logic) ]                           |
             |                                                       |
-            +--- State Changed? --------> [ Send Alert (N8N) ]      |
+            +--- State Changed? --------> [ Send Alert (Telegram) ]  |
             |                                                       |
             +--- Internet OK? ----------> [ Send Heartbeat (CF) ]   |
             |                                                       |
@@ -154,7 +154,7 @@ The project has evolved into a **Monorepo** architecture to manage both the main
 * **`main.py`**: Contains the application's main execution loop. It coordinates initialization, data collection, state processing, and metric persistence.
 * **`config.py`**: Centralizes environment variable reading, global constant definitions, and parsing of service configuration.
 * **`monitors.py`**: Groups the functions responsible for obtaining system data (CPU, RAM, Disk) and performing HTTP/HTTPS and Docker health checks.
-* **`alerts.py`**: Implements the logic for transient and stable state management, as well as notification mechanisms (N8N webhooks) and Cloudflare heartbeat communication.
+* **`alerts.py`**: Implements the logic for transient and stable state management, as well as direct Telegram notifications (Bot API) and Cloudflare heartbeat communication.
 * **`network.py`**: Provides the abstraction layer for network operations, including session optimization and the `smart_request` logic for DNS Override.
 * **`database.py`**: Encapsulates all operations related to the SQLite database and the saving of collected metrics in each cycle.
 
@@ -237,7 +237,7 @@ All state logic is managed through a single generic function, `check_state_chang
 
 ### Notification Logic
 
-The system sends alerts to the `N8N_WEBHOOK_URL` under the following conditions, now including robustness and detail mechanisms:
+The system sends alerts directly to Telegram (`TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID`) under the following conditions, now including robustness and detail mechanisms:
 
 1. **Robustness and Retries:**
     * If sending the alert fails (e.g., webhook timeout), the system automatically retries up to **3 times** before giving up, ensuring critical alerts reach their destination.
@@ -323,7 +323,8 @@ System behavior is centrally controlled via environment variables (`.env` files)
 | :--- | :---: | :--- | :--- |
 | `SECRET_KEY` | **Yes** | Shared key to authenticate with the Cloudflare Worker. | `sk_12345abcdef` |
 | `HEARTBEAT_URL` | **Yes** | Cloudflare Worker endpoint URL for heartbeats. | `https://worker.dev/api/heartbeat` |
-| `N8N_WEBHOOK_URL` | No | Webhook URL for external alerts (Slack, Discord, etc). | `https://n8n.mi-server.com/...` |
+| `TELEGRAM_BOT_TOKEN` | Yes | Telegram bot token for direct alerts. | `123456:ABC...` |
+| `TELEGRAM_CHAT_ID` | Yes | Telegram chat ID for direct alerts. | `6250609810` |
 | `SQLITE_DB_PATH` | No | Internal path for the SQLite database file. | `data/metrics.db` |
 
 ### Service Monitoring
@@ -364,7 +365,7 @@ System behavior is centrally controlled via environment variables (`.env` files)
 
 2. **Configure Variables:**
     * Copy `.env.prod.example` to `.env.prod`.
-    * Fill in `SECRET_KEY`, `HEARTBEAT_URL`, `N8N_WEBHOOK_URL`, and corresponding `SERVICE_URL_*`.
+    * Fill in `SECRET_KEY`, `HEARTBEAT_URL`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, and corresponding `SERVICE_URL_*`.
 3. **Run:**
 
     ```bash

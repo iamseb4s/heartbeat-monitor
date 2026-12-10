@@ -11,16 +11,21 @@ def mock_environment():
     Mock external dependencies and configuration for all integration tests.
     Patches constants in config, alerts, and database modules to ensure isolation.
     """
+    import alerts as alerts_mod
+    alerts_mod.global_states.clear()
     with patch('config.HEARTBEAT_URL', "http://worker.test/heartbeat"), \
          patch('alerts.HEARTBEAT_URL', "http://worker.test/heartbeat"), \
          patch('config.SECRET_KEY', "test-secret"), \
          patch('alerts.SECRET_KEY', "test-secret"), \
-         patch('config.N8N_WEBHOOK_URL', "http://n8n.test/webhook"), \
-         patch('alerts.N8N_WEBHOOK_URL', "http://n8n.test/webhook"), \
+         patch('config.TELEGRAM_BOT_TOKEN', "test-token"), \
+         patch('alerts.TELEGRAM_BOT_TOKEN', "test-token"), \
+         patch('config.TELEGRAM_CHAT_ID', "12345"), \
+         patch('alerts.TELEGRAM_CHAT_ID', "12345"), \
          patch('config.SQLITE_DB_PATH', ":memory:"), \
          patch('network.INTERNAL_DNS_OVERRIDE_IP', None), \
          patch('monitors.get_container_count', return_value=5): 
         yield
+    alerts_mod.global_states.clear()
 
 def test_integration_full_cycle_with_db(tmp_path):
     """

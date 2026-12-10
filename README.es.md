@@ -101,7 +101,7 @@ El agente opera en un bucle principal, ejecutándose cada 10 segundos, coordinan
             v                                                       |
     [ 3. Procesar Estado (Debounce Logic) ]                         |
             |                                                       |
-            +--- ¿Cambio de Estado? ---> [ Enviar Alerta (N8N) ]    |
+            +--- ¿Cambio de Estado? ---> [ Enviar Alerta (Telegram) ] |
             |                                                       |
             +--- ¿Internet OK? --------> [ Enviar Heartbeat (CF) ]  |
             |                                                       |
@@ -154,7 +154,7 @@ El proyecto ha evolucionado hacia una arquitectura de **Monorepo** para gestiona
 * **`main.py`**: Contiene el bucle principal de ejecución de la aplicación. Coordina la inicialización, la recolección de datos, el procesamiento de estado y la persistencia de métricas.
 * **`config.py`**: Centraliza la lectura de variables de entorno, la definición de constantes globales y el parseo de la configuración de servicios a monitorizar.
 * **`monitors.py`**: Agrupa las funciones responsables de obtener datos del sistema (CPU, RAM, Disco) y realizar los health checks HTTP/HTTPS y Docker.
-* **`alerts.py`**: Implementa la lógica de gestión de estado transitorio y estable, así como el mecanismo de envío de alertas a través de webhooks N8N y la comunicación de latidos al worker de Cloudflare.
+* **`alerts.py`**: Implementa la lógica de gestión de estado transitorio y estable, así como el envío directo de notificaciones a Telegram (Bot API) y la comunicación de latidos al worker de Cloudflare.
 * **`network.py`**: Provee la capa de abstracción para red, incluyendo optimización de sesiones y la lógica `smart_request` para DNS Override.
 * **`database.py`**: Encapsula todas las operaciones relacionadas con la base de datos SQLite y el guardado de métricas recolectadas en cada ciclo.
 
@@ -237,7 +237,7 @@ Toda la lógica de estado se gestiona a través de una única función genérica
 
 ### Lógica de Notificación
 
-El sistema envía alertas al `N8N_WEBHOOK_URL` bajo las siguientes condiciones, incluyendo ahora mecanismos de robustez y detalle:
+El sistema envía alertas directo a Telegram (`TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID`) bajo las siguientes condiciones, incluyendo ahora mecanismos de robustez y detalle:
 
 1. **Robustez y Reintentos:**
     * Si el envío de la alerta falla (por ejemplo, timeout del webhook), el sistema reintenta automáticamente hasta **3 veces** antes de desistir, asegurando que las alertas críticas lleguen a su destino.
@@ -323,7 +323,8 @@ El comportamiento del sistema se controla centralizadamente a través de variabl
 | :--- | :---: | :--- | :--- |
 | `SECRET_KEY` | **Sí** | Clave compartida para autenticar con el Worker de Cloudflare. | `sk_12345abcdef` |
 | `HEARTBEAT_URL` | **Sí** | URL del endpoint del Cloudflare Worker para recibir latidos. | `https://worker.dev/api/heartbeat` |
-| `N8N_WEBHOOK_URL` | No | URL del webhook para alertas externas. | `https://n8n.mi-server.com/...` |
+| `TELEGRAM_BOT_TOKEN` | Sí | Token del bot de Telegram para alertas directas. | `123456:ABC...` |
+| `TELEGRAM_CHAT_ID` | Sí | ID del chat de Telegram para alertas directas. | `6250609810` |
 | `SQLITE_DB_PATH` | No | Ruta interna para el archivo de base de datos. | `data/metrics.db` |
 
 ### Monitorización de Servicios
@@ -364,7 +365,7 @@ El comportamiento del sistema se controla centralizadamente a través de variabl
 
 2. **Configurar Variables:**
     * Copia `.env.prod.example` a `.env.prod`.
-    * Rellena `SECRET_KEY`, `HEARTBEAT_URL`, `N8N_WEBHOOK_URL`, y las `SERVICE_URL_*` correspondientes.
+    * Rellena `SECRET_KEY`, `HEARTBEAT_URL`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, y las `SERVICE_URL_*` correspondientes.
 3. **Ejecutar:**
 
     ```bash

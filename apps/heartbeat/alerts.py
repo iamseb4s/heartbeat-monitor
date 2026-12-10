@@ -9,7 +9,8 @@ from network import smart_request # Import smart_request from network.py
 # --- Constants & Environment Variables ---
 SECRET_KEY = os.getenv('SECRET_KEY')
 HEARTBEAT_URL = os.getenv('HEARTBEAT_URL')
-N8N_WEBHOOK_URL = os.getenv('N8N_WEBHOOK_URL')
+TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN')
+TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID')
 LIMA_TZ = pytz.timezone('America/Lima')
 STATUS_CHANGE_THRESHOLD = int(os.getenv('STATUS_CHANGE_THRESHOLD', 4))
 LOOP_INTERVAL_SECONDS = int(os.getenv('LOOP_INTERVAL_SECONDS', 10))
@@ -35,10 +36,11 @@ def send_heartbeat(services_payload):
 
 def send_notification(item_name, new_status, old_status, extra_info=None, internet_ok=True):
     """
-    Sends a formatted, customized alert to the n8n webhook for any state change.
+    Sends a formatted alert directly to Telegram via Bot API for any state change.
+    Recreates what the n8n workflow did: {title, message} -> Telegram Markdown message.
     Includes robust error handling and retries.
     """
-    if not N8N_WEBHOOK_URL:
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         # Warning already logged at startup
         return
 
@@ -99,10 +101,15 @@ def send_notification(item_name, new_status, old_status, extra_info=None, intern
                 
             message = f"El servicio **{item_name}** presenta problemas.{error_msg}\n\n**Estado**: `{new_status}`\n**Hora**: {timestamp}"
 
+    # Direct Telegram send (same format n8n/notify-relay used: "title\n\nmessage")
+    text = f"{title}\n\n{message}"
+    telegram_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "Markdown"}
+
     # Retry logic
     for attempt in range(3):
         try:
-            smart_request('POST', N8N_WEBHOOK_URL, {}, json={"title": title, "message": message}, timeout=5)
+            smart_request('POST', telegram_url, {}, json=payload, timeout=5)
             print(f"STATE CHANGE ALERT sent for '{item_name}': {old_status or 'N/A'} -> {new_status or 'N/A'}")
             break
         except requests.exceptions.RequestException as e:

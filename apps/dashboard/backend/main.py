@@ -460,8 +460,7 @@ async def health_check():
 # Serve Root with Umami Analytics (Template)
 @app.get("/", response_class=HTMLResponse)
 async def read_root(request: Request):
-    return templates.TemplateResponse("index.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "index.html", {
         "umami_script_url": os.getenv("UMAMI_SCRIPT_URL"),
         "umami_website_id": os.getenv("UMAMI_WEBSITE_ID")
     })
