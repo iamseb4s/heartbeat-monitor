@@ -84,12 +84,22 @@ document.addEventListener("alpine:init", () => {
         });
 
         this.$watch("timeRange", () => {
-          this.fetchMetrics();
+          this.fetchMetrics('light');
+          this.fetchMetrics('full');
         });
 
-        // Start polling
-        this.fetchMetrics();
-        setInterval(() => this.fetchMetrics(), 10000);
+        // Two lanes: light (curves) every 10s, full (heavy stats) per range
+        // live/1h: 10s | 3h/6h/12h: 60s | 24h/7d: 120s | 30d: 300s
+        this.fetchMetrics('light');
+        this.fetchMetrics('full');
+        setInterval(() => this.fetchMetrics('light'), 10000);
+        const fullLoop = () => {
+          setTimeout(() => {
+            this.fetchMetrics('full');
+            fullLoop();
+          }, this.pollIntervalMs());
+        };
+        fullLoop();
       },
 
       // --- Helpers ---
@@ -327,21 +337,43 @@ document.addEventListener("alpine:init", () => {
       },
 
       // --- Core Data Logic ---
-      
-      currentRequestController: null, // Store the active controller
 
-      async fetchMetrics() {
-        // Cancel previous request if it exists
-        if (this.currentRequestController) {
-          this.currentRequestController.abort();
+      pollIntervalMs() {
+        switch (this.timeRange) {
+          case 'live':
+          case '1h':
+            return 10000;
+          case '3h':
+          case '6h':
+          case '12h':
+            return 60000;
+          case '24h':
+          case '7d':
+            return 120000;
+          case '30d':
+            return 300000;
+          default:
+            return 10000;
         }
-        
+      },
+
+      currentRequestController: null, // Store the active light controller
+      fullRequestController: null, // Store the active full (heavy stats) controller
+
+      async fetchMetrics(mode = 'light') {
+        const isLight = mode === 'light';
+        const key = isLight ? 'currentRequestController' : 'fullRequestController';
+        // Cancel previous request of the same lane if it exists
+        if (this[key]) {
+          this[key].abort();
+        }
+
         // Create new controller for this request
-        this.currentRequestController = new AbortController();
-        const signal = this.currentRequestController.signal;
+        this[key] = new AbortController();
+        const signal = this[key].signal;
 
         try {
-          const response = await fetch(`${API_URL}?range=${this.timeRange}`, { signal });
+          const response = await fetch(`${API_URL}?range=${this.timeRange}&mode=${mode}`, { signal });
           if (!response.ok) throw new Error("Backend response error: " + response.status);
           const data = await response.json();
           this.updateDashboard(data);
@@ -354,8 +386,8 @@ document.addEventListener("alpine:init", () => {
           }
         } finally {
            // Cleanup if this request finished naturally
-           if (this.currentRequestController && this.currentRequestController.signal === signal) {
-              this.currentRequestController = null;
+           if (this[key] && this[key].signal === signal) {
+              this[key] = null;
            }
         }
       },
