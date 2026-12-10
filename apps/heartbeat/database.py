@@ -52,6 +52,51 @@ def initialize_database():
             )
         """)
 
+        # 3. Table: daily_service_rollups (Pre-aggregated per-day per-service stats)
+        # One row per (date_lima, service_name). Percentiles stored as JSON.
+        # Raw data older than retention can be purged; history reads this table.
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS daily_service_rollups (
+                date_lima TEXT NOT NULL,
+                service_name TEXT NOT NULL,
+                checks INTEGER NOT NULL,
+                healthy INTEGER NOT NULL DEFAULT 0,
+                down INTEGER NOT NULL DEFAULT 0,
+                error INTEGER NOT NULL DEFAULT 0,
+                timeout INTEGER NOT NULL DEFAULT 0,
+                unknown INTEGER NOT NULL DEFAULT 0,
+                uptime_pct REAL NOT NULL DEFAULT 0,
+                lat_count INTEGER NOT NULL DEFAULT 0,
+                lat_avg REAL,
+                lat_min REAL,
+                lat_max REAL,
+                lat_jitter REAL,
+                lat_percentiles_json TEXT,
+                PRIMARY KEY (date_lima, service_name)
+            )
+        """)
+
+        # 4. Table: daily_global_rollups (Pre-aggregated per-day host stats)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS daily_global_rollups (
+                date_lima TEXT PRIMARY KEY,
+                cycles INTEGER NOT NULL,
+                net_uptime_pct REAL NOT NULL DEFAULT 0,
+                net_ok INTEGER NOT NULL DEFAULT 0,
+                net_fail INTEGER NOT NULL DEFAULT 0,
+                worker_uptime_pct REAL NOT NULL DEFAULT 0,
+                worker_dist_json TEXT,
+                cpu_avg REAL, cpu_min REAL, cpu_max REAL, cpu_jitter REAL,
+                cpu_percentiles_json TEXT,
+                ram_avg REAL, ram_min REAL, ram_max REAL,
+                disk_avg REAL, disk_min REAL, disk_max REAL,
+                ping_avg REAL, ping_min REAL, ping_max REAL, ping_jitter REAL,
+                ping_percentiles_json TEXT,
+                cycle_avg REAL, cycle_min REAL, cycle_max REAL, cycle_jitter REAL,
+                cycle_percentiles_json TEXT
+            )
+        """)
+
         # Create indexes for efficient querying
         cur.execute("CREATE INDEX IF NOT EXISTS idx_cycles_timestamp ON monitoring_cycles(timestamp_lima);")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_checks_service_name ON service_checks(service_name);")

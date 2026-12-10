@@ -87,7 +87,7 @@ document.addEventListener("alpine:init", () => {
           this.fetchMetrics();
         });
 
-        // Start polling
+        // Poll every 10s regardless of range: rollups keep long ranges cheap
         this.fetchMetrics();
         setInterval(() => this.fetchMetrics(), 10000);
       },
@@ -327,7 +327,7 @@ document.addEventListener("alpine:init", () => {
       },
 
       // --- Core Data Logic ---
-      
+
       currentRequestController: null, // Store the active controller
 
       async fetchMetrics() {
@@ -335,7 +335,7 @@ document.addEventListener("alpine:init", () => {
         if (this.currentRequestController) {
           this.currentRequestController.abort();
         }
-        
+
         // Create new controller for this request
         this.currentRequestController = new AbortController();
         const signal = this.currentRequestController.signal;

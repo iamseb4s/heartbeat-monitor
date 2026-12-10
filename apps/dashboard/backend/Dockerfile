@@ -18,5 +18,5 @@ COPY frontend/ frontend/
 # Expose FastAPI port
 EXPOSE 8000
 
-# Run the application
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+# Run the application (sin --reload: prod no debe observar archivos)
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]

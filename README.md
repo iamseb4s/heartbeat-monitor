@@ -117,6 +117,7 @@ The agent operates in a main loop, executing every 10 seconds, coordinating coll
 4. **State Processing:** Changes (Healthy <-> Error/Down/Timeout) are evaluated against defined thresholds.
 5. **Notification/Heartbeat:** If critical changes occur or a heartbeat is due, optimized JSON payloads are sent to external endpoints.
 6. **Persistence:** An atomic commit of all cycle metrics is made to the local database.
+7. **Daily Maintenance (background):** Once per day, a daemon thread rolls up the previous closed day and purges raw data beyond `RAW_RETENTION_DAYS`; the monitoring loop keeps running unaffected.
 
 ## 📂 Code Structure (Monorepo)
 
@@ -131,6 +132,7 @@ The project has evolved into a **Monorepo** architecture to manage both the main
 │   │   ├── monitors.py      # Health checks and metrics logic.
 │   │   ├── alerts.py        # State management and notifications.
 │   │   ├── network.py       # Network layer (Smart Request, IPv4).
+│   │   ├── rollup.py        # Daily rollups + raw retention job.
 │   │   └── database.py      # SQLite persistence.
 │   ├── dashboard/           # Visualization Panel (New)
 │   │   ├── backend/         # FastAPI API for analytics.
@@ -157,6 +159,7 @@ The project has evolved into a **Monorepo** architecture to manage both the main
 * **`alerts.py`**: Implements the logic for transient and stable state management, as well as direct Telegram notifications (Bot API) and Cloudflare heartbeat communication.
 * **`network.py`**: Provides the abstraction layer for network operations, including session optimization and the `smart_request` logic for DNS Override.
 * **`database.py`**: Encapsulates all operations related to the SQLite database and the saving of collected metrics in each cycle.
+* **`rollup.py`**: Builds pre-aggregated daily summaries (global + per-service, with deciles/percentiles) and purges raw data beyond the retention window. Also runnable standalone for backfills.
 
 ## Monitoring Services
 
@@ -291,6 +294,29 @@ Stores individual status for each monitored service per cycle. 1:N relationship 
 | `status_code` | `INTEGER` | HTTP response code (e.g., 200, 500). |
 | `error_message` | `TEXT` | Error detail (Timeout, Connection Refused). |
 
+### Tables 3 & 4: Daily Rollups (Pre-aggregated History)
+
+To avoid scanning millions of rows when querying long ranges, the agent builds a **daily summary** for every closed day:
+
+* `daily_global_rollups`: one row per day with cycles, network/worker uptimes, worker status distribution and CPU/RAM/Disk/Ping/Cycle stats (avg, min, max, jitter) plus JSON percentiles (`d1`–`d9`, `p50`, `p90`, `p95`–`p99`).
+* `daily_service_rollups`: one row per (day, service) with status counts (healthy/down/error/timeout/unknown), uptime %, latency (avg/min/max/jitter) and JSON percentiles.
+
+These summaries are **permanent** (kept for audit) and are the data source for the dashboard's `7d` and `30d` ranges, reducing query time from ~6.5s to milliseconds.
+
+### Raw Data Retention
+
+A background daily job (daemon thread, never blocks the 10s loop) runs once a day:
+
+1. **Rollup:** aggregates any closed day that has no summary yet (idempotent, recovers from interruptions).
+2. **Purge:** deletes raw `monitoring_cycles`/`service_checks` data older than `RAW_RETENTION_DAYS` (30 by default). Rollups are never purged.
+
+The script can also be run manually:
+
+```bash
+docker exec heartbeat-agent-prod python rollup.py --rollup --db /app/data/metrics.db
+docker exec heartbeat-agent-prod python rollup.py --purge 30 --db /app/data/metrics.db
+```
+
 ## 🔌 Dashboard API (Backend)
 
 The dashboard backend exposes a REST API optimized for real-time and historical metric consumption. **Note:** The API implements automatic sanitization to hide internal infrastructure (real URLs) and mask technical errors, ensuring secure public exposure.
@@ -307,6 +333,9 @@ Returns the current system status and historical time series.
   * If you request `24h`, data is grouped into ~48-minute buckets.
   * If you request `live` (5m), data is returned in 10-second buckets (raw data).
   * **Benefit:** The frontend always receives ~30 points, keeping rendering fast and lightweight.
+
+* **Long ranges (`7d` and `30d`):**
+  Served from the daily rollup tables (one point per day) plus the current day's partial data from raw tables. No full-history scans, so responses stay in the millisecond range even with 30-day raw retention.
 
 * **Included Metrics:**
   * **Jitter:** Calculated as `MAX(latency) - MIN(latency)` per bucket.
@@ -347,6 +376,7 @@ System behavior is centrally controlled via environment variables (`.env` files)
 | `LOOP_INTERVAL_SECONDS` | Agent main loop interval (in seconds). | `10` |
 | `STATUS_CHANGE_THRESHOLD` | Confirmation threshold for state changes (Debounce). | `4` |
 | `SERVICE_TIMEOUT_SECONDS` | Maximum wait time for each service health check. | `2` |
+| `RAW_RETENTION_DAYS` | Days of raw data to keep; older data is purged after rollup (summaries are kept forever). | `30` |
 | `TARGET_DATA_POINTS` | Point density in dashboard charts (Bucketing). | `30` |
 | `TZ` | System timezone (e.g., `America/Lima`). | `UTC` |
 | `UMAMI_SCRIPT_URL` | Analytics script URL (optional). | `https://umami.io/script.js` |

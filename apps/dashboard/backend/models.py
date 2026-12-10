@@ -46,3 +46,56 @@ class ServiceCheck(Base):
     __table_args__ = (
         Index('idx_svc_cycle_lat', 'cycle_id', 'service_name', 'latency_ms'),
     )
+
+class DailyServiceRollup(Base):
+    """Pre-aggregated per-day per-service stats (survives raw retention purges)."""
+    __tablename__ = "daily_service_rollups"
+
+    date_lima = Column(String, primary_key=True)
+    service_name = Column(String, primary_key=True)
+    checks = Column(Integer, nullable=False)
+    healthy = Column(Integer, nullable=False, default=0)
+    down = Column(Integer, nullable=False, default=0)
+    error = Column(Integer, nullable=False, default=0)
+    timeout = Column(Integer, nullable=False, default=0)
+    unknown = Column(Integer, nullable=False, default=0)
+    uptime_pct = Column(Float, nullable=False, default=0)
+    lat_count = Column(Integer, nullable=False, default=0)
+    lat_avg = Column(Float)
+    lat_min = Column(Float)
+    lat_max = Column(Float)
+    lat_jitter = Column(Float)
+    lat_percentiles_json = Column(String)
+
+class DailyGlobalRollup(Base):
+    """Pre-aggregated per-day host stats (survives raw retention purges)."""
+    __tablename__ = "daily_global_rollups"
+
+    date_lima = Column(String, primary_key=True)
+    cycles = Column(Integer, nullable=False)
+    net_uptime_pct = Column(Float, nullable=False, default=0)
+    net_ok = Column(Integer, nullable=False, default=0)
+    net_fail = Column(Integer, nullable=False, default=0)
+    worker_uptime_pct = Column(Float, nullable=False, default=0)
+    worker_dist_json = Column(String)
+    cpu_avg = Column(Float)
+    cpu_min = Column(Float)
+    cpu_max = Column(Float)
+    cpu_jitter = Column(Float)
+    cpu_percentiles_json = Column(String)
+    ram_avg = Column(Float)
+    ram_min = Column(Float)
+    ram_max = Column(Float)
+    disk_avg = Column(Float)
+    disk_min = Column(Float)
+    disk_max = Column(Float)
+    ping_avg = Column(Float)
+    ping_min = Column(Float)
+    ping_max = Column(Float)
+    ping_jitter = Column(Float)
+    ping_percentiles_json = Column(String)
+    cycle_avg = Column(Float)
+    cycle_min = Column(Float)
+    cycle_max = Column(Float)
+    cycle_jitter = Column(Float)
+    cycle_percentiles_json = Column(String)
